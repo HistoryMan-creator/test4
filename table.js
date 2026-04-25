@@ -1,0 +1,976 @@
+// table.js — единый генератор таблиц для всех типов заданий
+// Заменяет 4 отдельные функции generateTable/Task3/Task5/Task7Table (~800 строк → ~350)
+'use strict';
+
+// ═══════════════════════════════════════════════════════════
+//  АЛГОРИТМЫ ПОДБОРА СТРОК ПО ЭПОХАМ
+// ═══════════════════════════════════════════════════════════
+
+// ── Fingerprint: события с одним годом+гео = «близнецы», не должны
+//    попадать вместе в одно задание и в дистракторы ──
+function eventFingerprint(d) {
+    const y = String(d.year).replace(/\D/g, '');
+    const g = (d.geo || '').toLowerCase().replace(/^(река |село |деревня |мыс |озеро )/, '').trim();
+    return y + '|' + g;
+}
+
+// ── Тематические группы: события одной группы НЕ попадают как дистракторы ──
+// Если в задании "присоединение Новгорода", то "присоединение Пскова" не будет дистрактором.
+const _thematicRules = [
+    { id: 'join',       re: /присоединени|включени.*состав|вхожден.*состав|ликвидация независимости/i },
+    { id: 'treaty_swe', re: /(?:мир|договор|перемири).*швец|швец.*(?:мир|договор)|столбов|ништадт|або.*швец|верель|фридрихсгам|кардис/i },
+    { id: 'treaty_tur', re: /(?:мир|договор).*(?:турц|осман|перси|иран)|кючук|(?:яссы|адрианопол|бухарест).*(?:договор|мир)|(?:договор|мир).*(?:яссы|адрианопол|бухарест)|сан-стефан|ункяр|туркманчай|гюлистан/i },
+    { id: 'treaty_pol', re: /(?:мир|договор|перемири).*(?:реч.*посполит|польш)|деулин|андрусов|поляновк/i },
+    { id: 'mongol',     re: /батый|батыя|нашестви.*монгол|монгол.*нашестви|монгольск.*войск/i },
+    { id: 'revolt',     re: /восстани|бунт(?!ую)|мятеж/i },
+    { id: 'found',      re: /^основани|основание/i },
+    { id: 'suvorov',    re: /суворов/i },
+    { id: 'ww2_ops',    re: /операци.*(?:багратион|искра|уран|кутузов|румянцев)|контрнаступлен.*(?:сталинград|москв)/i },
+    { id: 'crimean_w',  re: /крымск.*войн|оборон.*севастопол.*крымск|синоп.*эскадр/i },
+    { id: 'svo',        re: /специальн.*военн.*операц|вхожден.*(?:днр|лнр|херсон|запорож|донецк|луганск|российск.*федерац.*2022)/i },
+];
+
+function getEventGroup(d) {
+    const text = (d.event || '') + ' ' + (d.geo || '');
+    for (const rule of _thematicRules) {
+        if (rule.re.test(text)) return rule.id;
+    }
+    return null;
+}
+
+// Кеш групп: строится один раз при первом вызове
+let _groupCache = null;
+function ensureGroupCache() {
+    if (!_groupCache) {
+        _groupCache = {};
+        (window.bigData || []).forEach(d => {
+            const g = getEventGroup(d);
+            if (g) {
+                if (!_groupCache[g]) _groupCache[g] = [];
+                _groupCache[g].push(d);
+            }
+        });
+    }
+}
+
+// Task4: 75% — по одной из каждой эпохи, 25% — 2×XX + early + XVIII/XIX
+function pickTargetTask4(allowed, rowsCount) {
+    if (rowsCount !== 4) return null;
+    const ep = {};
+    TASK_EPOCHS.forEach(e => { ep[e] = shuffleArray(allowed.filter(f => f.c === e)); });
+    const usedEv = new Set();
+    const usedFP = new Set(); // fingerprints — запрет близнецов
+    const pick1 = (pool) => {
+        for (const f of pool) {
+            const fp = eventFingerprint(f);
+            if (!usedEv.has(f.event) && !usedFP.has(fp)) {
+                usedEv.add(f.event); usedFP.add(fp); return f;
+            }
+        }
+        return null;
+    };
+    const use20twice = Math.random() < 0.25;
+    let picked = [];
+    if (use20twice && ep['20th'].length >= 2) {
+        const p20a = pick1(ep['20th']), p20b = pick1(ep['20th']);
+        const pEa = pick1(ep['early']);
+        const midEp = Math.random() < 0.5 ? '18th' : '19th';
+        const pMid = pick1(ep[midEp]) || pick1(ep[midEp === '18th' ? '19th' : '18th']);
+        picked = [p20a, p20b, pEa, pMid].filter(Boolean);
+    } else {
+        TASK_EPOCHS.forEach(e => { const f = pick1(ep[e]); if (f) picked.push(f); });
+    }
+    return picked.length === 4 ? shuffleArray(picked) : null;
+}
+
+// Task3: строго по одному из каждой эпохи
+function pickTargetTask3(allowed, rowsCount) {
+    if (rowsCount !== 4) return null;
+    const ep = {};
+    TASK_EPOCHS.forEach(e => { ep[e] = shuffleArray(allowed.filter(f => f.c === e)); });
+    if (!TASK_EPOCHS.every(e => ep[e].length > 0)) return null;
+    const uP = new Set(), uF = new Set(), target = [];
+    TASK_EPOCHS.forEach(e => {
+        for (const f of ep[e]) {
+            if (uP.has(f.process) || uF.has(f.fact)) continue;
+            target.push(f); uP.add(f.process); uF.add(f.fact); break;
+        }
+    });
+    return target.length === 4 ? shuffleArray(target) : null;
+}
+
+// Task5: слоты по твоей схеме —
+//   Слот 1 (100%): Древность и Смута (<1700)
+//   Слот 2 (100%): XVIII и XIX века вместе (1700 — 1917 включительно, чтобы 1901-1918 не пустовали)
+//   Слот 3 (100%): ВОВ (1941-1945)
+//   Слот 4 (ротация): случайно одна из трёх категорий с равным шансом —
+//      * ранний СССР (1918-1940, без ВОВ)
+//      * поздний СССР + РФ (1946-2021)
+//      * СВО (>=2022)
+//   Если выбранной подкатегории нет в пуле, fallback на соседние.
+function pickTargetTask5(allowed, rowsCount) {
+    if (rowsCount !== 4) return null;
+    const isEarly    = f => f.year < 1700;
+    const isXVIIIXIX = f => f.year >= 1700 && f.year <= 1917;
+    const isWW2      = f => f.year >= 1941 && f.year <= 1945;
+    const isEarlySov = f => f.year >= 1918 && f.year < 1941;
+    const isLateSov  = f => f.year >= 1946 && f.year < 2022; // поздний СССР + РФ
+    const isSVO      = f => f.year >= 2022;
+
+    const slotUE = new Set(), slotUP = new Set();
+    const eventPersons = {};
+    (window.task5Data || []).forEach(d => {
+        if (!eventPersons[d.event]) eventPersons[d.event] = new Set();
+        eventPersons[d.event].add(d.person);
+    });
+    const selectedPersons = new Set(), selectedEvents = new Set();
+    const pick1 = (pool) => {
+        for (const f of pool) {
+            if (slotUE.has(f.event) || slotUP.has(f.person)) continue;
+            const myAlts = eventPersons[f.event] || new Set();
+            const fwd = [...selectedPersons].some(sp => myAlts.has(sp));
+            const rev = [...selectedEvents].some(se => (eventPersons[se] || new Set()).has(f.person));
+            if (fwd || rev) continue;
+            slotUE.add(f.event); slotUP.add(f.person);
+            selectedPersons.add(f.person); selectedEvents.add(f.event);
+            return f;
+        }
+        return null;
+    };
+    const shuf = shuffleArray([...allowed]);
+
+    const slot1 = pick1(shuf.filter(isEarly));
+    const slot2 = pick1(shuf.filter(isXVIIIXIX));
+    const slot3 = pick1(shuf.filter(isWW2));
+
+    // Слот 4: равномерная ротация по 3 подкатегориям XX+ века
+    const subcats = ['earlySov', 'lateSov', 'svo'];
+    const chosen = subcats[Math.floor(Math.random() * subcats.length)];
+    const filters = { earlySov: isEarlySov, lateSov: isLateSov, svo: isSVO };
+    const fallbackOrder = [chosen, ...shuffleArray(subcats.filter(s => s !== chosen))];
+    let slot4 = null;
+    for (const cat of fallbackOrder) {
+        slot4 = pick1(shuf.filter(filters[cat]));
+        if (slot4) break;
+    }
+
+    const slots = [slot1, slot2, slot3, slot4].filter(Boolean);
+    return slots.length === 4 ? shuffleArray(slots) : null;
+}
+
+// Task7: 50% схема A (1+1+1+1), 50% схема B (1+0+2+1)
+function pickTargetTask7(allowed, rowsCount) {
+    if (rowsCount !== 4) return null;
+    const ep = {};
+    TASK_EPOCHS.forEach(e => { ep[e] = allowed.filter(f => f.c === e); });
+
+    // Строим индекс: для каждой culture — все её traits из БД
+    const cultureTraits = {};
+    (window.task7Data || []).forEach(d => {
+        if (!cultureTraits[d.culture]) cultureTraits[d.culture] = new Set();
+        cultureTraits[d.culture].add(d.trait);
+    });
+
+    const pickFrom = (pool, count, usedC, usedT, selectedTraits, selectedCultures) => {
+        const res = [];
+        for (const f of shuffleArray([...pool])) {
+            if (res.length >= count) break;
+            if (usedC.has(f.culture) || usedT.has(f.trait)) continue;
+            const myAltTraits = cultureTraits[f.culture] || new Set();
+            // Прямая проверка: ранее выбранный trait подходит этой culture?
+            const fwd = [...selectedTraits].some(st => myAltTraits.has(st));
+            // Обратная проверка: trait этой записи подходит ранее выбранной culture?
+            const rev = [...selectedCultures].some(sc => {
+                const scAlts = cultureTraits[sc] || new Set();
+                return scAlts.has(f.trait);
+            });
+            if (fwd || rev) continue;
+            res.push(f);
+            usedC.add(f.culture);
+            usedT.add(f.trait);
+            selectedTraits.add(f.trait);
+            selectedCultures.add(f.culture);
+        }
+        return res;
+    };
+    const usedC = new Set(), usedT = new Set(), selectedTraits = new Set(), selectedCultures = new Set();
+    let picked = [];
+    if (Math.random() < 0.5) {
+        TASK_EPOCHS.forEach(e => { picked.push(...pickFrom(ep[e], 1, usedC, usedT, selectedTraits, selectedCultures)); });
+    } else {
+        picked.push(...pickFrom(ep['early'], 1, usedC, usedT, selectedTraits, selectedCultures));
+        picked.push(...pickFrom(ep['19th'], 2, usedC, usedT, selectedTraits, selectedCultures));
+        picked.push(...pickFrom(ep['20th'], 1, usedC, usedT, selectedTraits, selectedCultures));
+    }
+    return picked.length === 4 ? shuffleArray(picked) : null;
+}
+
+const EPOCH_PICKERS = { task3: pickTargetTask3, task4: pickTargetTask4, task5: pickTargetTask5, task7: pickTargetTask7 };
+
+// ═══════════════════════════════════════════════════════════
+//  SMART DISTRACTORS — генерация ловушек
+// ═══════════════════════════════════════════════════════════
+
+// ── Адаптивное правило «минимум N лет удалённости» для дистракторов task3/5/7.
+//    Если пользователь выбрал широкий период (span >= 120) — строго ±30 лет.
+//    Если узкий — правило смягчается, чтобы пул не иссякал.
+function _computeMinYearDistance(epochSpan) {
+    if (epochSpan >= 120) return 30;
+    if (epochSpan >= 80)  return 20;
+    if (epochSpan >= 40)  return 10;
+    if (epochSpan >= 15)  return 5;
+    return 0; // микро-период — правило отключено
+}
+
+function generateDistractors(task, target, missing) {
+    const poolItems = [...missing];
+
+    if (task === 'task4') {
+        return generateDistractorsTask4(target, poolItems);
+    }
+
+    // Task3/5/7: единая логика
+    const cfg = TASK_CONFIG[task];
+    const dataSource = cfg.data();
+    const targetPeriods = [...new Set(target.map(t => t.c))];
+    const periodOrder = TASK_EPOCHS;
+    const adjSet = new Set();
+    targetPeriods.forEach(p => {
+        const i = periodOrder.indexOf(p);
+        if (i > 0) adjSet.add(periodOrder[i - 1]);
+        if (i < periodOrder.length - 1) adjSet.add(periodOrder[i + 1]);
+    });
+    targetPeriods.forEach(p => adjSet.delete(p));
+
+    const fieldMap = { task3: 'fact', task5: 'person', task7: 'trait' };
+    const displayMap = { task3: 'process', task5: 'event', task7: 'culture' };
+    const field = fieldMap[task];
+    const displayField = displayMap[task];
+
+    // ── Собираем все "запрещённые" значения поля field ──
+    const usedVals = new Set(poolItems);
+    const targetDisplayVals = new Set(target.map(t => t[displayField]));
+
+    // 1) Прямая блокировка: любое значение field, которое в базе связано
+    //    с каким-то из target[displayField] — уже валидный ответ → не дистрактор.
+    dataSource.forEach(d => {
+        if (targetDisplayVals.has(d[displayField])) usedVals.add(d[field]);
+    });
+
+    // 2) Обратная блокировка: строим индекс field → все его displayField.
+    //    Любой кандидат, чей field хотя бы раз в базе связан с одним
+    //    из target[displayField] — тоже должен быть исключён.
+    //    (Эта проверка дублирует п.1 математически, но работает и для случаев,
+    //     когда один и тот же person/fact/trait появляется с разными display-values
+    //     в базе, т.е. это дополнительный defensive слой.)
+    const fieldToDisplays = {};
+    dataSource.forEach(d => {
+        const v = d[field];
+        if (!fieldToDisplays[v]) fieldToDisplays[v] = new Set();
+        fieldToDisplays[v].add(d[displayField]);
+    });
+
+    // ── Определяем эпох-диапазон и порог ±N лет ──
+    const targetPeriodSet = new Set(targetPeriods);
+    const relevantPool = dataSource.filter(d => targetPeriodSet.has(d.c));
+    const relevantYears = relevantPool.map(d => d.year).filter(y => typeof y === 'number');
+    const epochSpan = relevantYears.length
+        ? (Math.max(...relevantYears) - Math.min(...relevantYears))
+        : 0;
+    const initMinDist = _computeMinYearDistance(epochSpan);
+    const targetYears = target.map(t => t.year).filter(y => typeof y === 'number');
+
+    // ── Собираем кандидатов с данным порогом yearDist ──
+    // Правило «минимум ±N лет от target-года» защищает от тематических близнецов:
+    //   target=Избранная рада (1549) → в дистракторах НЕ должно быть Макария (1551)
+    //   или Курбского (1552), т.к. они тоже участники реформ Ивана IV.
+    //   target=свержение Лжедмитрия I (1606) → блокируем Болотникова (1606),
+    //   Пожарского (1612), Минина (1612) — все тематически в Смуте.
+    //
+    // ИСКЛЮЧЕНИЕ для task5: если конкретный target-год ∈ [1941, 1945] (ВОВ),
+    //   то правило к НЕМУ не применяется. Причина: в ВОВ множество деятелей
+    //   разных тем (лётчики, конструкторы, разведчики, писатели) — они по смыслу
+    //   не пересекаются, и блокировать их друг от друга вредно.
+    //   Но правило сохраняется для остальных target-лет того же задания.
+    const wwExempt = (ty) => (task === 'task5' && ty >= 1941 && ty <= 1945);
+    function collectCandidates(yearDist) {
+        const scored = [];
+        const seen = new Set();
+        dataSource.forEach(d => {
+            const val = d[field];
+            if (seen.has(val) || usedVals.has(val)) return;
+            // Обратная проверка: кандидат подходит как ответ для какого-то target.display?
+            const myDisplays = fieldToDisplays[val] || new Set();
+            for (const tdv of targetDisplayVals) {
+                if (myDisplays.has(tdv)) return; // семантический близнец — не дистрактор
+            }
+            // Правило ±N лет: применяется выборочно — не применяется к target-годам ВОВ (task5)
+            if (yearDist > 0 && typeof d.year === 'number' && targetYears.length) {
+                const tooClose = targetYears.some(ty => !wwExempt(ty) && Math.abs(d.year - ty) < yearDist);
+                if (tooClose) return;
+            }
+            seen.add(val);
+            const pri = targetPeriodSet.has(d.c) ? 0 : (adjSet.has(d.c) ? 1 : 2);
+            scored.push({ val, pri });
+        });
+        shuffleArray(scored);
+        scored.sort((a, b) => a.pri - b.pri);
+        return scored;
+    }
+
+    const fakesCount = Math.ceil(target.length / 2);
+    const needed = target.length + fakesCount;
+
+    // Основной проход
+    let scored = collectCandidates(initMinDist);
+
+    // FALLBACK: если не хватает — поэтапно снижаем порог
+    if (poolItems.length + scored.length < needed) {
+        for (const step of [20, 10, 5, 0]) {
+            if (step >= initMinDist) continue;
+            scored = collectCandidates(step);
+            if (poolItems.length + scored.length >= needed) break;
+        }
+    }
+
+    for (const s of scored) {
+        if (poolItems.length >= needed) break;
+        poolItems.push(s.val);
+    }
+
+    // ── Финальная дедупликация ──
+    const uniquePool = [];
+    const seenPool = new Set();
+    for (const item of poolItems) {
+        const str = String(item);
+        if (!seenPool.has(str)) { seenPool.add(str); uniquePool.push(item); }
+    }
+    return uniquePool;
+}
+
+function generateDistractorsTask4(target, poolItems) {
+    const rowsCount = target.length;
+    // Вычисляем blanks и hidden types
+    const blanksPerRow = Array(rowsCount).fill(1);
+    let rem = Math.floor(rowsCount * 1.5) - rowsCount;
+    while (rem > 0) {
+        const r = Math.floor(Math.random() * rowsCount);
+        if (blanksPerRow[r] < 2) { blanksPerRow[r]++; rem--; }
+    }
+
+    const totalBlanks = blanksPerRow.reduce((a, b) => a + b, 0);
+    const types = ['geo', 'event', 'year'];
+    const availableTypes = [];
+    for (let i = 0; i < totalBlanks; i++) availableTypes.push(types[i % 3]);
+
+    const fakesPerType = Math.ceil(rowsCount / 4);
+    const requiredFakes = { geo: fakesPerType, event: fakesPerType, year: fakesPerType };
+    const hiddenRowsData = [];
+
+    // ── Определяем группы для каждой строки ──
+    const rowGroups = target.map(getEventGroup);
+
+    function popType(av, excl) {
+        const valIds = av.map((t, i) => excl.includes(t) ? -1 : i).filter(i => i !== -1);
+        if (valIds.length === 0) return av.splice(Math.floor(Math.random() * av.length), 1)[0];
+        return av.splice(valIds[Math.floor(Math.random() * valIds.length)], 1)[0];
+    }
+
+    // ── Определяем что скрыть в каждой строке ──
+    // Правило: если строка из тематической группы И у неё 1 бланк → нельзя скрывать event в одиночку
+    // (иначе в дистракторах появится другое "присоединение" и не понять какое правильное)
+    const rowChoices = [];
+    target.forEach((row, idx) => {
+        const needed = blanksPerRow[idx];
+        const group = rowGroups[idx];
+        const chosen = [];
+
+        if (group && needed === 1) {
+            // Группированная строка с 1 бланком → только geo или year
+            const geoOrYear = availableTypes.filter(t => t !== 'event');
+            if (geoOrYear.length > 0) {
+                const pickIdx = availableTypes.indexOf(geoOrYear[Math.floor(Math.random() * geoOrYear.length)]);
+                chosen.push(availableTypes.splice(pickIdx, 1)[0]);
+            } else {
+                // Все geo/year разобраны → берём event, но ОБЯЗАТЕЛЬНО добавляем 2-й бланк (geo или year)
+                chosen.push(availableTypes.splice(availableTypes.indexOf('event'), 1)[0]);
+                // Принудительно добавляем geo или year из оставшихся (или создаём новый)
+                const extra = availableTypes.findIndex(t => t !== 'event');
+                if (extra !== -1) {
+                    chosen.push(availableTypes.splice(extra, 1)[0]);
+                } else {
+                    // Совсем крайний случай: добавляем год без учёта availableTypes
+                    chosen.push(Math.random() < 0.5 ? 'geo' : 'year');
+                }
+                blanksPerRow[idx] = 2;
+            }
+        } else {
+            for (let i = 0; i < needed; i++) chosen.push(popType(availableTypes, chosen));
+        }
+
+        hiddenRowsData.push({ row, types: chosen });
+        rowChoices.push(chosen);
+        chosen.forEach(key => poolItems.push(row[key]));
+    });
+
+    // ── FIX: устраняем дубликаты скрытых значений ──
+    const hiddenValues = new Map();
+    rowChoices.forEach((chosen, ri) => {
+        chosen.forEach((key, ti) => {
+            const val = String(target[ri][key]);
+            if (!hiddenValues.has(val)) hiddenValues.set(val, []);
+            hiddenValues.get(val).push({ ri, ti });
+        });
+    });
+    for (const [val, slots] of hiddenValues) {
+        if (slots.length < 2) continue;
+        for (let s = 1; s < slots.length; s++) {
+            const { ri, ti } = slots[s];
+            const row = target[ri];
+            const curKey = rowChoices[ri][ti];
+            const allHiddenVals = new Set();
+            rowChoices.forEach((ch, i) => ch.forEach((k, j) => {
+                if (i !== ri || j !== ti) allHiddenVals.add(String(target[i][k]));
+            }));
+            const alt = types.filter(t => t !== curKey && !rowChoices[ri].includes(t));
+            for (const newKey of alt) {
+                if (!allHiddenVals.has(String(row[newKey]))) {
+                    const oldIdx = poolItems.indexOf(String(row[curKey]));
+                    if (oldIdx !== -1) poolItems.splice(oldIdx, 1);
+                    poolItems.push(row[newKey]);
+                    rowChoices[ri][ti] = newKey;
+                    hiddenRowsData[ri].types[ti] = newKey;
+                    break;
+                }
+            }
+        }
+    }
+
+    // ── Строим bannedVals ──
+    // 1) Близнецы (same year+geo) → банятся полностью (все поля)
+    const targetFPs = new Set(target.map(eventFingerprint));
+    const bannedVals = new Set(poolItems.map(String));
+    window.bigData.forEach(d => {
+        if (targetFPs.has(eventFingerprint(d)) && !target.includes(d)) {
+            bannedVals.add(String(d.geo));
+            bannedVals.add(String(d.event));
+            bannedVals.add(String(d.year));
+        }
+    });
+    // 2) Тематические группы → банятся ТОЛЬКО тексты событий
+    //    Год и гео из группы — ОТЛИЧНЫЕ дистракторы (проверяют знания)
+    const targetGroupIds = new Set(rowGroups.filter(Boolean));
+    ensureGroupCache();
+    if (targetGroupIds.size > 0 && _groupCache) {
+        for (const gid of targetGroupIds) {
+            (_groupCache[gid] || []).forEach(d => {
+                if (!target.includes(d)) {
+                    bannedVals.add(String(d.event)); // бан только на текст события
+                }
+            });
+        }
+    }
+    // 3) Записи с ИДЕНТИЧНЫМ текстом event → банятся ВСЕ их поля
+    //    Если event="вхождение в состав РФ" у target, а в базе ещё 3 таких —
+    //    их geo/year создают неразрешимую неоднозначность
+    const targetEvents = new Set(target.map(t => t.event));
+    window.bigData.forEach(d => {
+        if (targetEvents.has(d.event) && !target.includes(d)) {
+            bannedVals.add(String(d.geo));
+            bannedVals.add(String(d.event));
+            bannedVals.add(String(d.year));
+        }
+    });
+
+    // Авто-ловушки для годов.
+    //
+    // Факт считается «ТОПОВЫМ», если его год уже размечен в trapDict вручную.
+    // Для ТОПовых событий (Куликовская, Бородино, Сталинград и т.п.) выпускник
+    // ДОЛЖЕН знать год точно, поэтому допустимы близкие даты-ловушки.
+    //
+    // Для НЕ-ТОПовых событий (второстепенные битвы, города, указы) лучше
+    // давать тематически близкие дистракторы (даже с разницей 100+ лет),
+    // либо события той же эпохи с отступом ≥40 лет — чтобы случайная близость
+    // в 2-3 года не создавала ложное ощущение ошибки ученика.
+    function autoYearTraps(yearStr, targetFact) {
+        const y = parseInt(yearStr, 10);
+        if (!y) return [];
+        const period = targetFact && targetFact.c;
+        const targetGroup = targetFact ? getEventGroup(targetFact) : null;
+
+        // Является ли дата «ТОПовой»? Проверяем наличие ключа в trapDict.
+        const isTopEvent = typeof trapDict !== 'undefined' && trapDict.hasOwnProperty(yearStr);
+
+        const seen = new Set();
+        const thematic = []; // тематически родственные (любое расстояние)
+        const farSame  = []; // та же эпоха, отступ ≥40 лет
+        const nearSame = []; // та же эпоха, отступ <40 лет
+        const closeAll = []; // ближайшие ≤50 лет (для ТОПовых — поведение как было раньше)
+
+        window.bigData.forEach(d => {
+            const dy = parseInt(d.year, 10);
+            if (!dy || dy === y || seen.has(d.year)) return;
+            seen.add(d.year);
+            const dist = Math.abs(dy - y);
+            if (targetGroup && getEventGroup(d) === targetGroup) {
+                thematic.push({ val: d.year, dist });
+            }
+            if (period && d.c === period) {
+                if (dist >= 40) farSame.push({ val: d.year, dist });
+                else            nearSame.push({ val: d.year, dist });
+            }
+            if (dist <= 50) closeAll.push({ val: d.year, dist });
+        });
+
+        thematic.sort((a, b) => a.dist - b.dist);
+        farSame.sort((a, b) => a.dist - b.dist);
+        nearSame.sort((a, b) => b.dist - a.dist); // чем дальше, тем лучше в fallback
+        closeAll.sort((a, b) => a.dist - b.dist);
+
+        if (isTopEvent) {
+            // ТОП: близкие даты — «злые» ловушки, как и было. trapDict всё равно
+            // имеет приоритет 60% над этим auto-fallback.
+            return [
+                ...closeAll.slice(0, 4).map(c => c.val),
+                ...thematic.slice(0, 2).map(c => c.val),
+            ];
+        }
+
+        // НЕ-ТОП: приоритет тематическим, затем отступ ≥40, последним — fallback
+        return [
+            ...thematic.slice(0, 4).map(c => c.val),
+            ...farSame.slice(0, 4).map(c => c.val),
+            ...nearSame.slice(0, 2).map(c => c.val),
+        ];
+    }
+
+    function autoGeoTraps(geoStr, period) {
+        const targetGeos = new Set(target.map(t => t.geo));
+        const seen = new Set(), result = [];
+        shuffleArray(window.bigData.filter(d => d.c === period && !targetGeos.has(d.geo) && d.geo !== geoStr))
+            .forEach(d => { if (!seen.has(d.geo)) { seen.add(d.geo); result.push(d.geo); } });
+        return result.slice(0, 5);
+    }
+
+    const targetPeriodSet = new Set(target.map(t => t.c));
+    const pFacts = window.bigData.filter(d => targetPeriodSet.has(d.c));
+
+    ['geo', 'event', 'year'].forEach(type => {
+        for (let i = 0; i < requiredFakes[type]; i++) {
+            const relHid = hiddenRowsData.find(h => h.types.includes(type));
+            // Ручные ловушки
+            if (typeof trapDict !== 'undefined' && relHid && Math.random() < 0.6) {
+                const pT = trapDict[relHid.row[type]];
+                if (pT && pT.length > 0) {
+                    const trap = pT[Math.floor(Math.random() * pT.length)];
+                    if (!bannedVals.has(trap)) { poolItems.push(trap); bannedVals.add(trap); continue; }
+                }
+            }
+            // Авто-ловушки для годов
+            if (type === 'year' && relHid) {
+                const picked = autoYearTraps(relHid.row.year, relHid.row).find(t => !bannedVals.has(t));
+                if (picked) { poolItems.push(picked); bannedVals.add(picked); continue; }
+            }
+            // Авто-ловушки для гео
+            if (type === 'geo' && relHid) {
+                const picked = autoGeoTraps(relHid.row.geo, relHid.row.c).find(t => !bannedVals.has(t));
+                if (picked) { poolItems.push(picked); bannedVals.add(picked); continue; }
+            }
+            // Fallback
+            let fnd = false, att = 0;
+            while (!fnd && att < 50) {
+                const rF = pFacts[Math.floor(Math.random() * pFacts.length)];
+                if (rF && !bannedVals.has(rF[type])) { poolItems.push(rF[type]); bannedVals.add(rF[type]); fnd = true; }
+                att++;
+            }
+        }
+    });
+
+    // ── Финальная дедупликация пула ──
+    const uniquePool = [];
+    const seenPool = new Set();
+    for (const item of poolItems) {
+        const s = String(item);
+        if (!seenPool.has(s)) { seenPool.add(s); uniquePool.push(item); }
+    }
+
+    return { poolItems: uniquePool, rowChoices, blanksPerRow };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ЕДИНЫЙ ГЕНЕРАТОР ТАБЛИЦ
+// ═══════════════════════════════════════════════════════════
+
+function generateTable() {
+    const task = window.state.currentTask;
+
+    // Автовыбор задания в режиме ошибок
+    if (window.state.currentMode === 'mistakes') {
+        const mPool = window.state.mistakesPool || [];
+        const now = Date.now();
+        const availableTasks = [];
+        TASK_LIST.forEach(t => {
+            const cfg = TASK_CONFIG[t];
+            const hasM = mPool.some(m => m.task === t);
+            const p = cfg.data();
+            const hasE = p.some(f => {
+                const d = window.state.stats.factStreaks[cfg.keyFn(f)];
+                return d && d.level > 0 && d.nextReview <= now;
+            });
+            if (hasM || hasE) availableTasks.push(t);
+        });
+        if (availableTasks.length > 0) {
+            const randomTask = availableTasks[Math.floor(Math.random() * availableTasks.length)];
+            window.state.currentTask = randomTask;
+            $('filter-task').value = randomTask;
+        }
+    }
+
+    // Режим детектива — отдельная логика
+    if (window.state.currentMode === 'detective') return generateDetectiveTable();
+
+    // Task4 имеет 3-колоночную таблицу с множественными скрытыми полями — отдельная ветка
+    if (window.state.currentTask === 'task4') return generateTask4Table();
+
+    // Task3/5/7 — единая логика 2-колоночной таблицы
+    return generateTwoColumnTable();
+}
+
+// Task3/5/7 — единый генератор 2-колоночных таблиц
+function generateTwoColumnTable() {
+    const task = window.state.currentTask;
+    const cfg = TASK_CONFIG[task];
+
+    window.state.tableHasMistake = false;
+    window.state.answersRevealed = false;
+
+    const isForced4 = window.state.currentMode === 'speedrun' || window.state.currentMode === 'duel';
+    const rowsCount = isForced4 ? 4 : (parseInt($('filter-rows').value) || 4);
+    const actualPeriod = isForced4 ? 'all' : ($('filter-period').value || 'all');
+
+    // Сброс UI
+    resetTableUI();
+
+    $('table-head').innerHTML = `<tr>${cfg.tableHeaders.map((h, i) =>
+        `<th class="p-1.5 sm:p-3 text-[11px] sm:text-[14px] font-bold border-b border-gray-200 dark:border-[#2c2c2c] w-[${cfg.headerWidths[i]}] ${i === 0 ? 'text-left pl-2 sm:pl-4' : 'border-l border-gray-200 dark:border-[#2c2c2c] text-center'}">${h}</th>`
+    ).join('')}</tr>`;
+
+    // Получаем пул
+    let allowed = getFilteredPool(actualPeriod, rowsCount);
+    if (!allowed || allowed.length === 0) {
+        $('task-table-body').innerHTML = `<tr><td colspan="2" class="p-10 text-center font-bold text-rose-500 bg-white dark:bg-[#1e1e1e]">⚠️ Нет событий!</td></tr>`;
+        return;
+    }
+
+    // Подбираем строки
+    let target = [];
+    if (window.state.isHomeworkMode && window.state.hwTargetIndices?.length > 0) {
+        const dataSource = cfg.data();
+        const count = Math.min(rowsCount, window.state.hwCurrentPool.length);
+        window.state.hwCurrentPool.slice(0, count).forEach(i => {
+            if (dataSource[i]) target.push(dataSource[i]);
+        });
+    } else {
+        const picker = EPOCH_PICKERS[task];
+        // Умный подбор работает если доступны все эпохи (all, или кастом покрывающий все)
+        const coversAll = TASK_EPOCHS.every(e => allowed.some(f => f.c === e));
+        if (coversAll && picker) target = picker(allowed, rowsCount) || [];
+        if (target.length === 0) {
+            // Fallback: случайный выбор с дедупликацией
+            target = [];
+            const dedupeKey = task === 'task7' ? 'culture' : (task === 'task3' ? 'process' : 'event');
+            const dedupeKey2 = task === 'task3' ? 'fact' : (task === 'task5' ? 'person' : 'trait');
+            const used1 = new Set(), used2 = new Set();
+            // Task7: дополнительная проверка на кросс-неоднозначность
+            const selectedTraits = new Set();
+            const selectedCultures7 = new Set();
+            const cultureTraits7 = {};
+            if (task === 'task7') {
+                (window.task7Data || []).forEach(d => {
+                    if (!cultureTraits7[d.culture]) cultureTraits7[d.culture] = new Set();
+                    cultureTraits7[d.culture].add(d.trait);
+                });
+            }
+            // Task5: аналогичная проверка для event→person
+            const selectedPersons5 = new Set();
+            const selectedEvents5 = new Set();
+            const eventPersons5 = {};
+            if (task === 'task5') {
+                (window.task5Data || []).forEach(d => {
+                    if (!eventPersons5[d.event]) eventPersons5[d.event] = new Set();
+                    eventPersons5[d.event].add(d.person);
+                });
+            }
+            const shuf = shuffleArray([...allowed]);
+            for (const f of shuf) {
+                if (target.length >= rowsCount) break;
+                if (used1.has(f[dedupeKey])) continue;
+                if (dedupeKey2 && used2.has(f[dedupeKey2])) continue;
+                // Task7: trait не должен быть альтернативой другой уже выбранной culture и наоборот
+                if (task === 'task7') {
+                    const myAlts = cultureTraits7[f.culture] || new Set();
+                    const fwd = [...selectedTraits].some(st => myAlts.has(st));
+                    const rev = [...selectedCultures7].some(sc => (cultureTraits7[sc]||new Set()).has(f[dedupeKey2]));
+                    if (fwd || rev) continue;
+                }
+                // Task5: person не должен быть альтернативой другого уже выбранного event и наоборот
+                if (task === 'task5') {
+                    const myAlts = eventPersons5[f.event] || new Set();
+                    const fwd = [...selectedPersons5].some(sp => myAlts.has(sp));
+                    const rev = [...selectedEvents5].some(se => (eventPersons5[se]||new Set()).has(f.person));
+                    if (fwd || rev) continue;
+                }
+                target.push(f);
+                used1.add(f[dedupeKey]);
+                if (dedupeKey2) { used2.add(f[dedupeKey2]); selectedTraits.add(f[dedupeKey2]); }
+                if (task === 'task7') selectedCultures7.add(f.culture);
+                if (task === 'task5') { selectedPersons5.add(f.person); selectedEvents5.add(f.event); }
+            }
+        }
+    }
+
+    // Сортировка по году для task3
+    if (task === 'task3') {
+        const sortByYear = $('filter-sort-year') && $('filter-sort-year').checked;
+        if (sortByYear) target.sort((a, b) => (a.year || 0) - (b.year || 0));
+    }
+
+    window.state.currentTargetData = target;
+
+    // Определяем скрытое поле и отображаемое из конфига (единый источник правды)
+    const displayField = cfg.displayField;
+    const hiddenField = cfg.fieldName;
+
+    const missing = [];
+    const letters = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'И', 'К', 'Л', 'М'];
+    const trFrag = document.createDocumentFragment();
+
+    target.forEach((row, idx) => {
+        const tr = document.createElement('tr');
+        tr.className = "border-b border-gray-100 dark:border-[#2c2c2c] bg-white dark:bg-[#1e1e1e] transition-colors hover:bg-gray-50 dark:hover:bg-[#25282a]";
+        tr.dataset.index = idx;
+        missing.push(row[hiddenField]);
+
+        const chipClass = task === 'task7' ? 'task7-chip' : '';
+        tr.innerHTML = `<td class="p-1.5 sm:p-3 py-1.5 align-middle text-left border-r border-gray-100 dark:border-[#2c2c2c]"><span class="text-[11px] sm:text-[14px] font-bold text-gray-800 dark:text-gray-300 leading-relaxed block">${letters[idx] || '?'}) ${row[displayField]}</span></td>` +
+            `<td class="p-1 sm:p-3 py-1.5 align-middle text-center overflow-hidden"><div class="dnd-slot relative ${chipClass ? '' : ''}" data-expected="${String(row[hiddenField]).replace(/"/g, '&quot;')}" data-letter="?"></div></td>`;
+        trFrag.appendChild(tr);
+    });
+    $('task-table-body').appendChild(trFrag);
+
+    // Дистракторы
+    const poolItems = generateDistractors(task, target, missing);
+
+    const poolFrag = document.createDocumentFragment();
+    const chipExtraClass = task === 'task7' ? ' task7-chip' : '';
+    shuffleArray(poolItems).forEach(txt => {
+        const c = document.createElement('div');
+        c.className = 'dnd-chip' + chipExtraClass;
+        c.innerText = txt;
+        c.dataset.pureText = txt;
+        poolFrag.appendChild(c);
+    });
+    $('pool-container').appendChild(poolFrag);
+}
+
+// Task4 — 3-колоночная таблица со смешанными скрытыми полями
+function generateTask4Table() {
+    window.state.tableHasMistake = false;
+    window.state.answersRevealed = false;
+
+    const isForced4 = window.state.currentMode === 'speedrun' || window.state.currentMode === 'duel';
+    const rowsCount = isForced4 ? 4 : (parseInt(DOM['filter-rows']?.value || $('filter-rows').value) || 4);
+    const actualPeriod = isForced4 ? 'all' : (DOM['filter-period']?.value || $('filter-period').value || 'all');
+
+    resetTableUI();
+
+    if (generateTable._lastHeadTask !== 'task4') {
+        $('table-head').innerHTML = `<tr><th class="p-1.5 sm:p-3 text-[11px] sm:text-[14px] font-bold border-b border-gray-200 dark:border-[#2c2c2c] w-[27.5%] text-center">🗺️ Объект</th><th class="p-1.5 sm:p-3 text-[11px] sm:text-[14px] font-bold border-b border-gray-200 dark:border-[#2c2c2c] w-[45%] border-l border-gray-200 dark:border-[#2c2c2c] text-center">📜 Событие</th><th class="p-1.5 sm:p-3 text-[11px] sm:text-[14px] font-bold border-b border-gray-200 dark:border-[#2c2c2c] w-[27.5%] border-l border-gray-200 dark:border-[#2c2c2c] text-center">⏳ Дата</th></tr>`;
+        generateTable._lastHeadTask = 'task4';
+    }
+
+    let target = [];
+    if (window.state.isHomeworkMode && window.state.hwTargetIndices?.length > 0) {
+        const count = Math.min(rowsCount, window.state.hwCurrentPool.length);
+        window.state.hwCurrentPool.slice(0, count).forEach(i => {
+            if (window.bigData[i]) target.push(window.bigData[i]);
+        });
+    } else {
+        const allowed = getFilteredPool(actualPeriod, rowsCount);
+        if (!allowed || allowed.length === 0) {
+            $('task-table-body').innerHTML = `<tr><td colspan="3" class="p-10 text-center font-bold text-rose-500 bg-white dark:bg-[#1e1e1e]">⚠️ Нет событий!</td></tr>`;
+            return;
+        }
+        // Умный подбор работает если доступны все эпохи (all, или кастом покрывающий все)
+        const coversAllEpochs4 = TASK_EPOCHS.every(e => allowed.some(f => f.c === e));
+        if (coversAllEpochs4) target = pickTargetTask4(allowed, rowsCount) || [];
+        if (target.length === 0) {
+            // Fallback с дедупликацией по event text + fingerprint
+            target = [];
+            const usedEvents = new Set();
+            const usedFPs = new Set();
+            for (const f of shuffleArray([...allowed])) {
+                if (target.length >= rowsCount) break;
+                const fp = eventFingerprint(f);
+                if (!usedEvents.has(f.event) && !usedFPs.has(fp)) {
+                    target.push(f); usedEvents.add(f.event); usedFPs.add(fp);
+                }
+            }
+        }
+    }
+
+    window.state.currentTargetData = target;
+
+    // Генерация дистракторов для task4
+    const result = generateDistractorsTask4(target, []);
+    const { poolItems, rowChoices } = result;
+
+    const letters = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'И', 'К', 'Л', 'М', 'Н', 'О', 'П'];
+    let lIdx = 0;
+    const trFrag = document.createDocumentFragment();
+
+    target.forEach((row, idx) => {
+        const tr = document.createElement('tr');
+        tr.className = "border-b border-gray-100 dark:border-[#2c2c2c] bg-white dark:bg-[#1e1e1e] transition-colors hover:bg-gray-50 dark:hover:bg-[#25282a]";
+        tr.dataset.index = idx;
+        const chosen = rowChoices[idx];
+
+        ['geo', 'event', 'year'].forEach(key => {
+            const td = document.createElement('td');
+            td.className = "p-1 sm:p-3 py-1.5 align-middle text-center overflow-hidden border-l border-gray-100 dark:border-[#2c2c2c] first:border-l-0";
+            if (chosen.includes(key)) {
+                td.innerHTML = `<div class="dnd-slot relative" data-expected="${String(row[key]).replace(/"/g, '&quot;')}" data-letter="${letters[lIdx] || '?'}"></div>`;
+                lIdx++;
+            } else {
+                const style = key === 'year' ? "font-bold text-blue-800 dark:text-blue-400" : "text-gray-700 dark:text-gray-300";
+                let cH = `<span class="text-[11px] sm:text-[14px] ${style} leading-relaxed block">${row[key]}</span>`;
+                if (key === 'geo' && typeof geoDict !== 'undefined' && geoDict[row[key]]) {
+                    cH = `<span onclick="openMapModal('${row[key]}')" title="На карте" class="text-[11px] sm:text-[14px] font-bold text-blue-600 dark:text-blue-400 underline decoration-dashed cursor-pointer block">${row[key]}</span>`;
+                }
+                td.innerHTML = cH;
+            }
+            tr.appendChild(td);
+        });
+        trFrag.appendChild(tr);
+    });
+    $('task-table-body').appendChild(trFrag);
+
+    const pFrag = document.createDocumentFragment();
+    shuffleArray(poolItems).forEach(txt => {
+        const c = document.createElement('div');
+        c.className = "dnd-chip";
+        c.innerText = txt;
+        c.dataset.pureText = txt;
+        pFrag.appendChild(c);
+    });
+    $('pool-container').appendChild(pFrag);
+}
+
+// Сброс UI таблицы
+function resetTableUI() {
+    const poolTitle = DOM['pool-title'] || $('pool-title');
+    if (poolTitle) poolTitle.innerHTML = '<span>🧩</span> ВАРИАНТЫ';
+    const stamp = DOM['detective-stamp'] || $('detective-stamp');
+    if (stamp) stamp.classList.add('hidden');
+
+    const checkBtns = DOM['check-buttons'] || $('check-buttons');
+    if (checkBtns) { checkBtns.classList.remove('hidden'); checkBtns.classList.add('flex'); }
+
+    const btnSure = DOM['check-btn-sure'] || $('check-btn-sure');
+    if (btnSure) btnSure.innerHTML = '✅ Уверен';
+    const btnDoubt = DOM['check-btn-doubt'] || $('check-btn-doubt');
+    if (btnDoubt) btnDoubt.innerHTML = '🤔 Сомневаюсь';
+
+    const revealBtn = DOM['reveal-btn'] || $('reveal-btn');
+    if (revealBtn) {
+        revealBtn.className = "hidden text-gray-500 hover:text-orange-500 dark:text-gray-400 font-bold py-2 active:scale-95 text-[11px] sm:text-xs w-full transition-colors underline uppercase tracking-wider mt-2";
+        revealBtn.innerHTML = '👀 Сдаюсь, покажи ответы';
+    }
+
+    const nextBtn = DOM['next-btn'] || $('next-btn');
+    if (nextBtn) nextBtn.classList.add('hidden');
+
+    const tbody = DOM['task-table-body'] || $('task-table-body');
+    if (tbody) tbody.innerHTML = '';
+    const pool = DOM['pool-container'] || $('pool-container');
+    if (pool) pool.innerHTML = '';
+}
+
+// Обработка кликов по слотам и чипам
+function handleSlotClick(slot) {
+    if (slot.classList.contains('correct-slot') || slot.classList.contains('revealed-slot')) return;
+    haptic('light');
+    if (window.state.selectedChip) {
+        if (slot.classList.contains('has-item')) {
+            const oldC = slot.querySelector('.dnd-chip');
+            if (oldC) { oldC.classList.remove('in-slot', 'selected'); $('pool-container').appendChild(oldC); }
+        }
+        const newC = window.state.selectedChip;
+        newC.classList.remove('selected');
+        newC.classList.add('in-slot');
+        slot.innerHTML = '';
+        slot.appendChild(newC);
+        slot.classList.add('has-item');
+        slot.classList.remove('incorrect-slot');
+        window.state.selectedChip = null;
+        updateSlotGlow();
+    } else if (slot.classList.contains('has-item')) {
+        const oldC = slot.querySelector('.dnd-chip');
+        if (oldC) {
+            oldC.classList.remove('in-slot', 'selected');
+            $('pool-container').appendChild(oldC);
+            slot.innerHTML = '';
+            slot.classList.remove('has-item', 'incorrect-slot');
+        }
+    }
+}
+
+function updateSlotGlow() {
+    $$('.dnd-slot').forEach(s => s.classList.toggle('slot-ready', !!window.state.selectedChip && !s.classList.contains('has-item')));
+}
+
+window.onChipClick = function(chip, e) {
+    haptic('light');
+    const now = Date.now();
+    const timeSinceLastClick = now - (chip._lastClickTime || 0);
+
+    if (chip.classList.contains('crossed-out')) {
+        chip.classList.remove('crossed-out', 'opacity-30', 'line-through', 'grayscale', 'scale-90');
+        chip._lastClickTime = 0;
+    } else if (timeSinceLastClick < 300) {
+        chip.classList.add('crossed-out', 'opacity-30', 'line-through', 'grayscale', 'scale-90');
+        chip.classList.remove('selected');
+        if (window.state.selectedChip === chip) window.state.selectedChip = null;
+        updateSlotGlow();
+        e.stopPropagation();
+        chip._lastClickTime = now;
+        return;
+    }
+
+    chip._lastClickTime = now;
+
+    if (chip.classList.contains('in-slot')) {
+        e.stopPropagation();
+        const slot = chip.parentElement;
+        if (slot.classList.contains('correct-slot') || slot.classList.contains('revealed-slot')) return;
+        chip.classList.remove('in-slot', 'selected');
+        $('pool-container').appendChild(chip);
+        slot.innerHTML = '';
+        slot.classList.remove('has-item', 'incorrect-slot');
+        if (window.state.selectedChip === chip) window.state.selectedChip = null;
+        updateSlotGlow();
+        return;
+    }
+
+    if (window.state.selectedChip && window.state.selectedChip !== chip) {
+        window.state.selectedChip.classList.remove('selected');
+    }
+    if (window.state.selectedChip !== chip) {
+        window.state.selectedChip = chip;
+        chip.classList.add('selected');
+    } else {
+        window.state.selectedChip = null;
+        chip.classList.remove('selected');
+    }
+    updateSlotGlow();
+};
